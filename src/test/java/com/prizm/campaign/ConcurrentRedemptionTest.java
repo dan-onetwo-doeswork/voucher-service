@@ -1,5 +1,6 @@
 package com.prizm.campaign;
 
+import com.prizm.campaign.dto.RedeemFailureReason;
 import com.prizm.campaign.dto.RedeemResponse;
 import com.prizm.campaign.service.AuditClient;
 import com.prizm.campaign.service.VoucherService;
@@ -59,6 +60,7 @@ class ConcurrentRedemptionTest {
         List<RedeemResponse> results = redeemConcurrently(i -> code(i), i -> "racer");
 
         assertEquals(2, count(results, "OK"), "only the per-user limit may succeed");
+        assertEquals(VOUCHERS - 2, countReason(results, RedeemFailureReason.USER_LIMIT_REACHED));
         assertEquals(2, (int) jdbc.queryForObject(
                 "SELECT COUNT(*) FROM redemption WHERE campaign_id = ? AND user_id = 'racer'", Integer.class, CAMPAIGN_ID));
         assertEquals(STOCK - 2, (int) jdbc.queryForObject(
@@ -71,6 +73,7 @@ class ConcurrentRedemptionTest {
         List<RedeemResponse> results = redeemConcurrently(i -> code(0), i -> "user-" + i);
 
         assertEquals(1, count(results, "OK"), "a voucher may only be redeemed once");
+        assertEquals(VOUCHERS - 1, countReason(results, RedeemFailureReason.VOUCHER_ALREADY_REDEEMED));
         assertEquals(STOCK - 1, (int) jdbc.queryForObject(
                 "SELECT remaining_stock FROM campaign WHERE id = ?", Integer.class, CAMPAIGN_ID));
     }
@@ -101,6 +104,10 @@ class ConcurrentRedemptionTest {
 
     private static long count(List<RedeemResponse> results, String result) {
         return results.stream().filter(r -> result.equals(r.getResult())).count();
+    }
+
+    private static long countReason(List<RedeemResponse> results, RedeemFailureReason reason) {
+        return results.stream().filter(r -> reason == r.getReason()).count();
     }
 
     private static String code(int i) {

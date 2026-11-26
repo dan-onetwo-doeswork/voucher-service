@@ -14,6 +14,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Date;
 
+import static com.prizm.campaign.dto.RedeemFailureReason.*;
+
 @Service
 public class VoucherService {
 
@@ -39,7 +41,7 @@ public class VoucherService {
 
         Long campaignId = voucherRepository.findCampaignIdByCode(code);
         if (campaignId == null) {
-            return RedeemResponse.fail("Voucher not found");
+            return RedeemResponse.fail(VOUCHER_NOT_FOUND, "Voucher not found");
         }
 
         Campaign campaign = campaignRepository.findByIdForUpdate(campaignId).get();
@@ -48,26 +50,26 @@ public class VoucherService {
         Voucher voucher = voucherRepository.findByCode(code);
 
         if ("REDEEMED".equals(voucher.getStatus())) {
-            return RedeemResponse.fail("Voucher already redeemed");
+            return RedeemResponse.fail(VOUCHER_ALREADY_REDEEMED, "Voucher already redeemed");
         }
 
         if ("VOID".equals(voucher.getStatus())) {
-            return RedeemResponse.fail("Voucher is void");
+            return RedeemResponse.fail(VOUCHER_VOID, "Voucher is void");
         }
 
         if (!campaign.isActive()) {
-            return RedeemResponse.fail("Campaign is not active");
+            return RedeemResponse.fail(CAMPAIGN_INACTIVE, "Campaign is not active");
         }
 
         if (campaign.getRemainingStock() <= 0) {
-            return RedeemResponse.fail("Campaign out of stock");
+            return RedeemResponse.fail(CAMPAIGN_OUT_OF_STOCK, "Campaign out of stock");
         }
 
         // Counts every past redemption, including vouchers that were later voided.
         int limit = campaign.getMaxRedemptionsPerUser();
         long used = redemptionRepository.countByCampaignIdAndUserId(campaign.getId(), userId);
         if (used >= limit) {
-            return RedeemResponse.fail("Redemption limit reached: a user may redeem at most "
+            return RedeemResponse.fail(USER_LIMIT_REACHED, "Redemption limit reached: a user may redeem at most "
                     + limit + " voucher(s) in this campaign");
         }
 
@@ -93,7 +95,7 @@ public class VoucherService {
     public RedeemResponse voidVoucher(String code) {
         Voucher voucher = voucherRepository.findByCode(code);
         if (voucher == null) {
-            return RedeemResponse.fail("Voucher not found");
+            return RedeemResponse.fail(VOUCHER_NOT_FOUND, "Voucher not found");
         }
         voucher.setStatus("VOID");
         voucherRepository.save(voucher);

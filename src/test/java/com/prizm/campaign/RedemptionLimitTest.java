@@ -1,5 +1,6 @@
 package com.prizm.campaign;
 
+import com.prizm.campaign.dto.RedeemFailureReason;
 import com.prizm.campaign.dto.RedeemResponse;
 import com.prizm.campaign.model.Campaign;
 import com.prizm.campaign.repository.CampaignRepository;
@@ -32,6 +33,7 @@ class RedemptionLimitTest {
         RedeemResponse third = voucherService.redeem("RAYA-0003", "limit-user");
 
         assertEquals("FAILED", third.getResult());
+        assertEquals(RedeemFailureReason.USER_LIMIT_REACHED, third.getReason());
         assertTrue(third.getMessage().startsWith("Redemption limit reached"), third.getMessage());
         // A rejected attempt changes nothing.
         assertEquals("ACTIVE", voucherRepository.findByCode("RAYA-0003").getStatus());
@@ -44,7 +46,7 @@ class RedemptionLimitTest {
         // user-99 has one REDEEMED and one VOID redemption on campaign 1.
         RedeemResponse res = voucherService.redeem("RAYA-0001", "user-99");
         assertEquals("FAILED", res.getResult());
-        assertTrue(res.getMessage().startsWith("Redemption limit reached"), res.getMessage());
+        assertEquals(RedeemFailureReason.USER_LIMIT_REACHED, res.getReason());
     }
 
     @Test
@@ -61,6 +63,7 @@ class RedemptionLimitTest {
 
         // user-99 has 2 redemptions; with a limit of 3 one more is allowed, then rejected.
         assertEquals("OK", voucherService.redeem("RAYA-0001", "user-99").getResult());
-        assertEquals("FAILED", voucherService.redeem("RAYA-0002", "user-99").getResult());
+        assertEquals(RedeemFailureReason.USER_LIMIT_REACHED,
+                voucherService.redeem("RAYA-0002", "user-99").getReason());
     }
 }
