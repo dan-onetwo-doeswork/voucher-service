@@ -1,0 +1,1491 @@
+
+❯ There is a new requirement:
+  Each campaign should define the maximum number of vouchers a single user may
+  redeem in that campaign. When a user tries to redeem beyond their limit, the
+  request should be rejected with a clear reason.
+
+  Use 2 as the default limit for existing campaigns.
+
+  Create a plan for implementing this requirement.
+
+⏺ I'll start by exploring the codebase to see how campaigns and redemptions
+  work.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ I've read the codebase and written the plan below. No code has been changed.
+  Most of it is straightforward, but two things need care: what "redeemed" means
+  for vouchers that were later voided, and making the check hold up when
+  requests arrive at the same time.
+
+  Plan: per-user redemption limit per campaign
+
+  1. Decision for you: do voided redemptions count?
+
+  The sample data contains this case. user-99 has two redemption rows on
+  campaign 1:
+  - RAYA-0004, which is still REDEEMED
+  - RAYA-0005, which was redeemed and then voided (data.sql:10-11
+    (src/main/resources/data.sql#L10-L11))
+
+  ┌──────────────────────────────────────────────┬──────────────────────────┐
+  │                    Option                    │  user-99 on campaign 1   │
+  ├──────────────────────────────────────────────┼──────────────────────────┤
+  │ A. Count every redemption row (recommended)  │ 2 of 2: blocked          │
+  ├──────────────────────────────────────────────┼──────────────────────────┤
+  │ B. Don't count redemptions whose voucher is  │ 1 of 2: can redeem once  │
+  │ now VOID                                     │ more                     │
+  └──────────────────────────────────────────────┴──────────────────────────┘
+
+  I recommend A. It matches how the service already treats voiding: voidVoucher
+  doesn't return stock or delete the redemption row (VoucherService.java:80-88
+  (src/main/java/com/prizm/campaign/service/VoucherService.java#L80-L88)), so a
+  void doesn't currently undo a redemption. Option B is a business rule ("a void
+  gives back the user's slot"), so someone should decide it on purpose. If you
+  choose B, the count query joins to voucher and excludes status = 'VOID'.
+
+  2. Schema and model
+
+  - schema.sql (src/main/resources/schema.sql): add max_redemptions_per_user INT
+    NOT NULL DEFAULT 2 to campaign, plus CHECK (max_redemptions_per_user >= 1).
+    - The inserts in data.sql don't name the column, so all three seeded
+      campaigns get 2 automatically. That covers "default 2 for existing
+      campaigns".
+    - Add an index on redemption(campaign_id, user_id), since every redeem will
+      now query by those columns.
+  - Any persistent database outside the in-memory one: there's no migration tool
+    (Flyway/Liquibase), so you'd need to run this by hand: ALTER TABLE campaign
+    ADD COLUMN max_redemptions_per_user INT NOT NULL DEFAULT 2;
+  - Campaign.java (src/main/java/com/prizm/campaign/model/Campaign.java): add an
+    int maxRedemptionsPerUser field with getter and setter, mapped to the new
+    column.
+  - RedemptionRepository.java
+    (src/main/java/com/prizm/campaign/repository/RedemptionRepository.java): add
+    long countByCampaignIdAndUserId(Long campaignId, String userId).
+  - Don't edit the copies under bin/main/. They're build output that was
+    committed by mistake and gets regenerated.
+
+  3. The check in VoucherService.redeem
+
+  After the "campaign active" and "out of stock" checks, and before anything is
+  changed:
+
+  long used = redemptionRepository.countByCampaignIdAndUserId(campaign.getId(),
+  userId);
+  if (used >= campaign.getMaxRedemptionsPerUser()) {
+      return RedeemResponse.fail("Redemption limit reached: user may redeem at
+  most "
+          + campaign.getMaxRedemptionsPerUser() + " voucher(s) in this
+  campaign");
+  }
+
+  Every failure today returns HTTP 200 with result: "FAILED" and a text message,
+  so this follows the same pattern. I'd also add a reason code field to
+  RedeemResponse.java (src/main/java/com/prizm/campaign/dto/RedeemResponse.java)
+  (e.g. USER_LIMIT_REACHED), so the storefront doesn't have to parse message
+  text to show the right error. Adding a field won't break existing clients.
+
+  4. Concurrency (needed, or the limit can be bypassed)
+
+  redeem currently has no transaction and no locking: it reads, checks, then
+  writes. If the same user sends two requests at once while one below the limit,
+  both can pass the count check and both succeed. The existing stock decrement
+  and voucher double-redeem checks have the same race already.
+
+  Fix:
+  - Mark redeem as @Transactional.
+  - Load the campaign with a row lock: @Lock(PESSIMISTIC_WRITE) on a new
+    CampaignRepository.findByIdForUpdate(id). Then re-read the voucher status
+    inside the lock.
+  - This makes redemptions within one campaign run one at a time, which closes
+    the limit, stock and double-redeem races together.
+
+  There's a knock-on change. AuditClient makes a blocking HTTP call through a
+  RestTemplate with no timeout. Inside the new transaction, the campaign lock
+  would stay held for that whole call. Move the audit call to run after commit
+  (@TransactionalEventListener(phase = AFTER_COMMIT) or
+  TransactionSynchronization.afterCommit).
+
+  The trade-off is that one campaign's redemptions are fully serialized, which
+  may matter for a high-traffic "flash deal". If that becomes a bottleneck, the
+  next step is a (campaign_id, user_id) counter table updated with UPDATE ...
+  SET n = n + 1 WHERE n < limit. I wouldn't build that now.
+
+  5. Tests (VoucherServiceTest.java
+  (src/test/java/com/prizm/campaign/VoucherServiceTest.java))
+
+  The current tests share one in-memory database and don't reset it between
+  tests. For example, redeemActiveVoucherSucceeds uses up RAYA-0001 for every
+  later test. Make the new tests independent, either by resetting the database
+  with @Sql before each test or by creating their own campaigns and vouchers.
+
+  Cases to cover:
+  1. A new user can redeem up to the limit, and the next attempt fails with the
+     limit reason.
+  2. A rejected attempt changes nothing: the voucher stays ACTIVE, stock is
+     unchanged and no redemption row is added.
+  3. The limit is per campaign: a user who is at the limit on campaign 1 can
+     still redeem on campaign 2.
+  4. A campaign's own limit is used: set it to 1 and the second redemption
+     fails.
+  5. user-99 on campaign 1 gives the result that matches the option chosen in
+     section 1.
+  6. Concurrency: two threads, same user, one slot left. Exactly one should
+     succeed.
+
+  6. Docs
+
+  Update the README (README.md) to describe the per-user limit, its default of
+  2, and the new failure reason.
+
+  Out of scope
+
+  - There's no endpoint for creating or updating campaigns, so the limit can
+    only be set in the database for now. Say if you want an admin endpoint
+    added.
+  - Your uncommitted comment in CampaignStatsService is unrelated, and I'll
+    leave it alone.
+
+  Once you've picked an option for voided redemptions, I can implement this.
+
+❯ <ide_opened_file>The user opened the file /Users/daniel/Projects/voucher-serv
+  ice/src/main/java/com/prizm/campaign/service/VoucherService.java in the IDE.
+  This may or may not be related to the current task.</ide_opened_file>
+
+❯ Redemptions that are later voided should still count. There's a few different
+  parts of the codebase that will be changed. Let's do this one by one,
+  starting with the schema and model.
+
+⏺ Voided redemptions will count, so user-99 is already at the limit on campaign
+  1. Starting on section 2: the schema, the Campaign entity, and the count query
+  on the repository.
+
+  Read 3 files (ctrl+o to expand)
+
+⏺ Update(src/main/resources/schema.sql)
+  ⎿  Added 3 lines, removed 1 line
+       8      client_code     VARCHAR(50)  NOT NULL,
+       9      total_stock     INT          NOT NULL,
+      10      remaining_stock INT          NOT NULL,
+      11 -    active          BOOLEAN      NOT NULL DEFAULT TRUE         
+      11 +    active          BOOLEAN      NOT NULL DEFAULT TRUE,        
+      12 +    max_redemptions_per_user INT NOT NULL DEFAULT 2            
+      13 +        CHECK (max_redemptions_per_user >= 1)                  
+      14  );
+      15 
+      16  CREATE TABLE voucher (
+
+⏺ Update(src/main/resources/schema.sql)
+  ⎿  Added 2 lines
+      29      user_id     VARCHAR(80) NOT NULL,
+      30      created_at  TIMESTAMP   NOT NULL
+      31  );
+      32 +                                                               
+      33 +CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+         +gn_id, user_id);                                               
+
+⏺ Update(src/main/java/com/prizm/campaign/model/Campaign.java)
+  ⎿  Added 4 lines
+      22 
+      23      private boolean active;
+      24 
+      25 +    // Matches the column default; Hibernate writes every colum
+         +n on insert, so the DB default never applies here.             
+      26 +    @Column(name = "max_redemptions_per_user")                 
+      27 +    private int maxRedemptionsPerUser = 2;                     
+      28 +                                                               
+      29      public Long getId() { return id; }
+      30      public void setId(Long id) { this.id = id; }
+      31      public String getName() { return name; }
+
+⏺ Update(src/main/java/com/prizm/campaign/model/Campaign.java)
+  ⎿  Added 2 lines
+      38      public void setRemainingStock(int remainingStock) { this.re
+          mainingStock = remainingStock; }
+      39      public boolean isActive() { return active; }
+      40      public void setActive(boolean active) { this.active = activ
+          e; }
+      41 +    public int getMaxRedemptionsPerUser() { return maxRedemptio
+         +nsPerUser; }                                                   
+      42 +    public void setMaxRedemptionsPerUser(int maxRedemptionsPerU
+         +ser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; }   
+      43  }
+
+⏺ Update(src/main/java/com/prizm/campaign/repository/RedemptionRepository.java)
+  ⎿  Added 3 lines
+      10      List<Redemption> findByVoucherId(Long voucherId);
+      11 
+      12      List<Redemption> findByCampaignId(Long campaignId);
+      13 +                                                               
+      14 +    // Counts every redemption, including ones whose voucher wa
+         +s later voided.                                                
+      15 +    long countByCampaignIdAndUserId(Long campaignId, String use
+         +rId);                                                          
+      16  }
+
+⏺ Now I'll run the existing tests to confirm the schema loads and the entity
+  maps.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I've made the schema and model changes. The test run is still going in the
+  background (you moved it there), so I haven't confirmed yet that the schema
+  loads.
+
+  - schema.sql (src/main/resources/schema.sql): campaign has a new
+    max_redemptions_per_user column, INT NOT NULL DEFAULT 2, with a check that
+    it's at least 1. The seed data doesn't name this column, so all three
+    existing campaigns get a limit of 2. I also added an index on redemption
+    (campaign_id, user_id) for the per-user count.
+  - Campaign.java (src/main/java/com/prizm/campaign/model/Campaign.java): new
+    field maxRedemptionsPerUser with a getter and setter. It starts at 2 in the
+    Java code too. Without that, a campaign created in code (such as in a test)
+    would be saved with a limit of 0 and block everyone, because Hibernate
+    writes every column itself and the database default never applies.
+  - RedemptionRepository.java
+    (src/main/java/com/prizm/campaign/repository/RedemptionRepository.java): new
+    countByCampaignIdAndUserId, which counts every redemption row. Voided ones
+    are included, as you decided.
+
+  If this needs to run against a real database rather than the in-memory one,
+  run this by hand:
+  ALTER TABLE campaign ADD COLUMN max_redemptions_per_user INT NOT NULL DEFAULT
+  2;
+  ALTER TABLE campaign ADD CONSTRAINT chk_campaign_max_redemptions CHECK
+  (max_redemptions_per_user >= 1);
+  CREATE INDEX idx_redemption_campaign_user ON redemption (campaign_id,
+  user_id);
+
+  I'll report the test results when the run finishes. After that, the next step
+  is the limit check in VoucherService.redeem and the new reason field on the
+  response.
+
+⏺ Background command "Run the test suite" completed (exit code 0)
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ The build passed and all three existing tests pass, so the schema loads and
+  the Campaign entity maps the new column.
+
+  Nothing calls the new column or countByCampaignIdAndUserId yet. They'll get
+  exercised once the limit check and its tests are in.
+
+  Next is the limit check in VoucherService.redeem and the new reason field on
+  RedeemResponse.
+
+❯ <ide_selection>The user selected the lines 25 to 27 from /Users/daniel/Projec
+  ts/voucher-service/src/main/java/com/prizm/campaign/model/Campaign.java:
+  // Matches the column default; Hibernate writes every column on insert, so
+  the DB default never applies here.
+      @Column(name = "max_redemptions_per_user")
+      private int maxRedemptionsPerUser = 2;
+
+  This may or may not be related to the current task.</ide_selection>
+
+❯ While the default limit should be 2, it shouldn't be hardcoded to be 2 at the
+  backend as some new campaigns may have a limit that is higher.
+
+⏺ The = 2 was only a starting value, and setMaxRedemptionsPerUser could already
+  set a higher limit. You're right, though, that the default belongs in one
+  place. I'll remove it from the Java code so that a campaign saved without a
+  limit gets the database default.
+
+⏺ Update(src/main/java/com/prizm/campaign/model/Campaign.java)
+  ⎿  Added 3 lines, removed 2 lines
+      22 
+      23      private boolean active;
+      24 
+      25 -    // Matches the column default; Hibernate writes every colum
+         -n on insert, so the DB default never applies here.             
+      25 +    // Left null when not set: @DynamicInsert then omits the co
+         +lumn on insert so the                                          
+      26 +    // schema's DEFAULT applies. The default lives only in sche
+         +ma.sql.                                                        
+      27      @Column(name = "max_redemptions_per_user")
+      27 -    private int maxRedemptionsPerUser = 2;                     
+      28 +    private Integer maxRedemptionsPerUser;                     
+      29 
+      30      public Long getId() { return id; }
+      31      public void setId(Long id) { this.id = id; }
+
+⏺ Update(src/main/java/com/prizm/campaign/model/Campaign.java)
+  ⎿  Added 2 lines, removed 2 lines
+      39      public void setRemainingStock(int remainingStock) { this.re
+          mainingStock = remainingStock; }
+      40      public boolean isActive() { return active; }
+      41      public void setActive(boolean active) { this.active = activ
+          e; }
+      42 -    public int getMaxRedemptionsPerUser() { return maxRedemptio
+         -nsPerUser; }                                                   
+      43 -    public void setMaxRedemptionsPerUser(int maxRedemptionsPerU
+         -ser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; }   
+      42 +    public Integer getMaxRedemptionsPerUser() { return maxRedem
+         +ptionsPerUser; }                                               
+      43 +    public void setMaxRedemptionsPerUser(Integer maxRedemptions
+         +PerUser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; 
+         +}                                                              
+      44  }
+
+⏺ Update(src/main/java/com/prizm/campaign/model/Campaign.java)
+  ⎿  Added 2 lines
+       1  package com.prizm.campaign.model;
+       2 
+       3  import jakarta.persistence.*;
+       4 +import org.hibernate.annotations.DynamicInsert;                
+       5 
+       6  @Entity
+       7 +@DynamicInsert                                                 
+       8  @Table(name = "campaign")
+       9  public class Campaign {
+      10 
+
+⏺ The editor reports a duplicate field, so I'll check the file.
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ The warning about the leftover message is resolved: the file is fine. I'm
+  adding a test that checks a campaign saved without a limit gets 2 from the
+  database and an explicit higher limit is kept. · summary
+
+⏺ Write(src/test/java/com/prizm/campaign/CampaignRedemptionLimitDefaultTest.java
+       )
+  ⎿  Wrote 57 lines to src/test/java/com/prizm/campaign/CampaignRedemptionL
+     imitDefaultTest.java
+      1 package com.prizm.campaign;
+      2
+      3 import com.prizm.campaign.model.Campaign;
+      4 import com.prizm.campaign.repository.CampaignRepository;
+      5 import jakarta.persistence.EntityManager;
+      6 import org.junit.jupiter.api.Test;
+      7 import org.springframework.beans.factory.annotation.Autowired;
+      8 import org.springframework.boot.test.context.SpringBootTest;
+      9 import org.springframework.transaction.annotation.Transactional;
+     … +48 lines (ctrl+o to expand)
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I've taken the hardcoded 2 out of the Java code. The default of 2 now lives
+  only in schema.sql (src/main/resources/schema.sql), and any campaign can be
+  given a higher limit. All 6 tests pass: the 3 existing ones and 3 new ones.
+
+  How it works now, in Campaign.java
+  (src/main/java/com/prizm/campaign/model/Campaign.java):
+  - The limit field is now a nullable Integer with no starting value.
+  - The entity is marked @DynamicInsert, so a campaign saved without a limit
+    leaves that column out of the insert and gets the database default.
+  - A campaign saved with an explicit limit, such as 5, keeps it.
+
+  New test, CampaignRedemptionLimitDefaultTest.java
+  (src/test/java/com/prizm/campaign/CampaignRedemptionLimitDefaultTest.java),
+  covers three cases:
+  - A seeded campaign has a limit of 2.
+  - A campaign saved without a limit reads back as 2.
+  - A campaign saved with a limit of 5 reads back as 5.
+
+  Each test is rolled back afterwards, so nothing it saves leaks into other
+  tests.
+
+  One catch: when a campaign is saved without a limit, the Java object you saved
+  still holds null until the campaign is loaded again from the database. This
+  doesn't affect the redeem path, which always loads the campaign fresh. Any
+  future code that creates a campaign and then reads its limit straight away
+  would need to reload it first.
+
+  Next is the limit check in VoucherService.redeem and the reason field on
+  RedeemResponse.
+
+❯ <ide_opened_file>The user opened the file /Users/daniel/Projects/voucher-serv
+  ice/src/test/java/com/prizm/campaign/CampaignRedemptionLimitDefaultTest.java
+  in the IDE. This may or may not be related to the current
+  task.</ide_opened_file>
+
+❯ Let's work on the limit check in VoucherService.redeem
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 8 lines
+      56              return RedeemResponse.fail("Campaign out of stock")
+          ;
+      57          }
+      58 
+      59 +        // Counts every past redemption, including vouchers tha
+         +t were later voided.                                           
+      60 +        int limit = campaign.getMaxRedemptionsPerUser();       
+      61 +        long used = redemptionRepository.countByCampaignIdAndUs
+         +erId(campaign.getId(), userId);                                
+      62 +        if (used >= limit) {                                   
+      63 +            return RedeemResponse.fail("Redemption limit reache
+         +d: a user may redeem at most "                                 
+      64 +                    + limit + " voucher(s) in this campaign"); 
+      65 +        }                                                      
+      66 +                                                               
+      67          voucher.setStatus("REDEEMED");
+      68          voucher.setRedeemedBy(userId);
+      69          voucher.setRedeemedAt(new Date());
+
+⏺ Now some tests for the check. Each one is rolled back so it doesn't use up
+  seeded vouchers for the other tests.
+
+⏺ Write(src/test/java/com/prizm/campaign/RedemptionLimitTest.java)
+  ⎿  Wrote 66 lines to
+     src/test/java/com/prizm/campaign/RedemptionLimitTest.java
+       1 package com.prizm.campaign;
+       2
+       3 import com.prizm.campaign.dto.RedeemResponse;
+       4 import com.prizm.campaign.model.Campaign;
+       5 import com.prizm.campaign.repository.CampaignRepository;
+       6 import com.prizm.campaign.repository.RedemptionRepository;
+       7 import com.prizm.campaign.repository.VoucherRepository;
+       8 import com.prizm.campaign.service.VoucherService;
+       9 import org.junit.jupiter.api.Test;
+      10 import org.springframework.beans.factory.annotation.Autowired;
+     … +56 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All 10 tests pass, but only because of test-class order: one test permanently
+  redeems RAYA-0001 in the shared in-memory database. I'm making that test class
+  roll back its changes so the new tests don't depend on run order. · summary
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(src/test/java/com/prizm/campaign/VoucherServiceTest.java)
+  ⎿  Added 2 lines
+       5  import org.junit.jupiter.api.Test;
+       6  import org.springframework.beans.factory.annotation.Autowired;
+       7  import org.springframework.boot.test.context.SpringBootTest;
+       8 +import org.springframework.transaction.annotation.Transactional
+         +;                                                              
+       9 
+      10  import static org.junit.jupiter.api.Assertions.assertEquals;
+      11 
+      12  @SpringBootTest
+      13 +@Transactional                                                 
+      14  class VoucherServiceTest {
+      15 
+      16      @Autowired
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The limit check is in VoucherService.redeem, and all 10 tests pass.
+
+  The check, in VoucherService.java:59-65
+  (src/main/java/com/prizm/campaign/service/VoucherService.java#L59-L65): it
+  runs after the "not active" and "out of stock" checks and before anything is
+  changed. It counts all of the user's redemptions in the campaign, voided ones
+  included. If that count has reached the campaign's limit, the request is
+  rejected with:
+
+  ▎ Redemption limit reached: a user may redeem at most 2 voucher(s) in this
+  ▎ campaign
+
+  New tests, in RedemptionLimitTest.java
+  (src/test/java/com/prizm/campaign/RedemptionLimitTest.java):
+  - Up to the limit: a user can redeem 2 vouchers, and the 3rd is rejected. The
+    rejected attempt changes nothing: the voucher stays ACTIVE, stock is
+    unchanged and no redemption row is added.
+  - Voided redemptions count: user-99 is blocked on campaign 1.
+  - Per campaign: user-99 can still redeem on campaign 2.
+  - Campaign's own limit: raising campaign 1's limit to 3 lets user-99 redeem
+    once more, then blocks them.
+
+  Change to an existing test: I marked VoucherServiceTest.java
+  (src/test/java/com/prizm/campaign/VoucherServiceTest.java) @Transactional.
+  Before, redeemActiveVoucherSucceeds permanently redeemed RAYA-0001 in the
+  database all test classes share. The new tests only passed because their
+  classes happened to run first. Every test class now rolls back its changes, so
+  the order they run in no longer matters. My attempt to rerun the classes in a
+  different order didn't actually change the order, so this rests on the
+  rollbacks rather than on a test run.
+
+  Still to do:
+  - Concurrency (section 4): this check can still be bypassed by two
+    simultaneous requests from the same user. redeem needs a transaction and a
+    lock on the campaign row, and the audit call needs to run after commit.
+  - reason code on RedeemResponse: optional, so the storefront can tell this
+    failure apart without parsing the message.
+  - README update.
+
+❯ <ide_opened_file>The user opened the file
+  /Users/daniel/Projects/voucher-service/src/main/resources/data.sql in the
+  IDE. This may or may not be related to the current task.</ide_opened_file>
+
+❯ Cool, I've tested the changes so far and the redemption limit works as
+  expected. Let's work on the concurrency now.
+
+⏺ I'll implement section 4 of the plan:
+  - Make redeem one transaction that locks the campaign row first, so
+    redemptions within a campaign run one at a time.
+  - Move the audit call to after commit, so the lock isn't held during the HTTP
+    call.
+  - Add a test that fires simultaneous requests at it.
+
+  Read 3 files (ctrl+o to expand)
+
+⏺ Update(src/main/java/com/prizm/campaign/repository/CampaignRepository.java)
+  ⎿  Added 11 lines
+       1  package com.prizm.campaign.repository;
+       2 
+       3  import com.prizm.campaign.model.Campaign;
+       4 +import jakarta.persistence.LockModeType;                       
+       5  import org.springframework.data.jpa.repository.JpaRepository;
+       6 +import org.springframework.data.jpa.repository.Lock;           
+       7 +import org.springframework.data.jpa.repository.Query;          
+       8 +import org.springframework.data.repository.query.Param;        
+       9 
+      10  import java.util.List;
+      11 +import java.util.Optional;                                     
+      12 
+      13  public interface CampaignRepository extends JpaRepository<Campa
+          ign, Long> {
+      14 
+      15      List<Campaign> findByClientCode(String clientCode);
+      16 +                                                               
+      17 +    // SELECT ... FOR UPDATE: holds the campaign row until the 
+         +transaction ends, so                                           
+      18 +    // redemptions within one campaign run one at a time. Must 
+         +be called inside a transaction.                                
+      19 +    @Lock(LockModeType.PESSIMISTIC_WRITE)                      
+      20 +    @Query("select c from Campaign c where c.id = :id")        
+      21 +    Optional<Campaign> findByIdForUpdate(@Param("id") Long id);
+      22  }
+
+⏺ Update(src/main/java/com/prizm/campaign/repository/VoucherRepository.java)
+  ⎿  Added 6 lines
+      2 
+      3  import com.prizm.campaign.model.Voucher;
+      4  import org.springframework.data.jpa.repository.JpaRepository;
+      5 +import org.springframework.data.jpa.repository.Query;           
+      6 +import org.springframework.data.repository.query.Param;         
+      7 
+      8  import java.util.List;
+      9 
+     ...
+      11 
+      12      Voucher findByCode(String code);
+      13 
+      14 +    // Returns only the campaign id, so no Voucher is loaded be
+         +fore the campaign lock is taken.                               
+      15 +    @Query("select v.campaignId from Voucher v where v.code = :
+         +code")                                                         
+      16 +    Long findCampaignIdByCode(@Param("code") String code);     
+      17 +                                                               
+      18      List<Voucher> findByCampaignId(Long campaignId);
+      19  }
+
+⏺ Write(src/main/java/com/prizm/campaign/service/RedemptionCompletedEvent.java)
+  ⎿  Wrote 5 lines to
+     src/main/java/com/prizm/campaign/service/RedemptionCompletedEvent.java
+      1 package com.prizm.campaign.service;
+      2
+      3 /** Published by {@link VoucherService#redeem} once a redemption
+        has been written. */
+      4 public record RedemptionCompletedEvent(String clientCode, String
+        voucherCode, String userId) {
+      5 }
+
+⏺ Write(src/main/java/com/prizm/campaign/service/RedemptionAuditListener.java)
+  ⎿  Wrote 33 lines to
+     src/main/java/com/prizm/campaign/service/RedemptionAuditListener.java
+       1 package com.prizm.campaign.service;
+       2
+       3 import org.slf4j.Logger;
+       4 import org.slf4j.LoggerFactory;
+       5 import org.springframework.stereotype.Component;
+       6 import org.springframework.transaction.event.TransactionPhase;
+       7 import org.springframework.transaction.event.TransactionalEventL
+         istener;
+       8
+       9 /**
+     … +24 lines (ctrl+o to expand)
+
+⏺ Next, I'll rework redeem itself:
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 14 lines, removed 5 lines
+      29      private RedemptionRepository redemptionRepository;
+      30 
+      31      @Autowired
+      32 -    private AuditClient auditClient;                           
+      32 +    private ApplicationEventPublisher eventPublisher;          
+      33 
+      34 +    /**                                                        
+      35 +     * Locks the voucher's campaign row first, then reads and c
+         +hecks everything else.                                         
+      36 +     * Concurrent redemptions in the same campaign therefore ru
+         +n one at a time, so the                                        
+      37 +     * voucher-status, stock and per-user-limit checks can't be
+         + passed twice by racing requests.                              
+      38 +     */                                                        
+      39 +    @Transactional                                             
+      40      public RedeemResponse redeem(String code, String userId) {
+      41 
+      36 -        Voucher voucher = voucherRepository.findByCode(code);  
+      37 -        if (voucher == null) {                                 
+      42 +        Long campaignId = voucherRepository.findCampaignIdByCod
+         +e(code);                                                       
+      43 +        if (campaignId == null) {                              
+      44              return RedeemResponse.fail("Voucher not found");
+      45          }
+      46 
+      47 +        Campaign campaign = campaignRepository.findByIdForUpdat
+         +e(campaignId).get();                                           
+      48 +                                                               
+      49 +        // Read after the lock, so this sees any redemption com
+         +mitted by a request that held it before us.                    
+      50 +        Voucher voucher = voucherRepository.findByCode(code);  
+      51 +                                                               
+      52          if ("REDEEMED".equals(voucher.getStatus())) {
+      53              return RedeemResponse.fail("Voucher already redeeme
+          d");
+      54          }
+     ...
+      57              return RedeemResponse.fail("Voucher is void");
+      58          }
+      59 
+      49 -        Campaign campaign = campaignRepository.findById(voucher
+         -.getCampaignId()).get();                                       
+      50 -                                                               
+      60          if (!campaign.isActive()) {
+      61              return RedeemResponse.fail("Campaign is not active"
+          );
+      62          }
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 3 lines, removed 5 lines
+      85                  voucher.getId(), campaign.getId(), userId, new
+          Date());
+      86          redemptionRepository.save(redemption);
+      87 
+      88 -        try {                                                  
+      89 -            auditClient.recordRedemption(campaign.getClientCode
+         -(), voucher.getCode(), userId);                                
+      90 -        } catch (Exception e) {                                
+      91 -            log.error("audit call failed");                    
+      92 -        }                                                      
+      88 +        // Audited by RedemptionAuditListener after commit, out
+         +side the campaign lock.                                        
+      89 +        eventPublisher.publishEvent(                           
+      90 +                new RedemptionCompletedEvent(campaign.getClient
+         +Code(), voucher.getCode(), userId));                           
+      91 
+      92          return RedeemResponse.ok(voucher.getCode(), campaign.ge
+          tRemainingStock());
+      93      }
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 2 lines, removed 2 lines
+       7  import com.prizm.campaign.repository.CampaignRepository;
+       8  import com.prizm.campaign.repository.RedemptionRepository;
+       9  import com.prizm.campaign.repository.VoucherRepository;
+      10 -import org.slf4j.Logger;                                       
+      11 -import org.slf4j.LoggerFactory;                                
+      10  import org.springframework.beans.factory.annotation.Autowired;
+      11 +import org.springframework.context.ApplicationEventPublisher;  
+      12  import org.springframework.stereotype.Service;
+      13 +import org.springframework.transaction.annotation.Transactional
+         +;                                                              
+      14 
+      15  import java.util.Date;
+      16 
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Removed 2 lines
+      17  @Service
+      18  public class VoucherService {
+      19 
+      20 -    private static final Logger log = LoggerFactory.getLogger(V
+         -oucherService.class);                                          
+      21 -                                                               
+      20      @Autowired
+      21      private VoucherRepository voucherRepository;
+      22 
+
+⏺ The editor errors were from edits applied one at a time, so the build will
+  confirm. Next I'm writing a concurrency test that commits for real, with its
+  own campaign cleaned up afterwards and AuditClient mocked. · summary
+
+⏺ Write(src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java)  ⎿  Wrote 109 lines to
+     src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java
+       1 package com.prizm.campaign;
+       2
+       3 import com.prizm.campaign.dto.RedeemResponse;
+       4 import com.prizm.campaign.service.AuditClient;
+       5 import com.prizm.campaign.service.VoucherService;
+       6 import org.junit.jupiter.api.AfterEach;
+       7 import org.junit.jupiter.api.BeforeEach;
+       8 import org.junit.jupiter.api.Test;
+       9 import org.springframework.beans.factory.annotation.Autowired;
+      10 import org.springframework.boot.test.context.SpringBootTest;
+     … +99 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All 12 tests pass. Next I'll check that the concurrency test can actually
+  fail. I'll temporarily swap the locking lookup for a plain findById, run the
+  test 5 times, then put the lock back.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Without the lock, both tests failed on every run, so I'm restoring it and
+  rerunning the suite a few times to confirm it passes consistently. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Redemptions are now safe against simultaneous requests. The full suite passed
+  on 3 reruns, 12 tests each time.
+
+  How redeem works now (VoucherService.java
+  (src/main/java/com/prizm/campaign/service/VoucherService.java)):
+  - redeem runs as a single transaction. It first looks up only the voucher's
+    campaign id, then locks that campaign's row (new findByIdForUpdate in
+    CampaignRepository.java
+    (src/main/java/com/prizm/campaign/repository/CampaignRepository.java)).
+    Other redemptions in the same campaign wait until this one commits.
+  - The voucher is read only after the lock is taken, so the voucher-status,
+    stock and per-user limit checks all see what earlier requests committed.
+    That closes the limit race, and also the existing ones where one voucher
+    could be redeemed twice or stock could be decremented twice.
+  - The failure messages and the order they're checked in haven't changed.
+
+  Audit call: redeem now publishes a RedemptionCompletedEvent, and the new
+  RedemptionAuditListener.java
+  (src/main/java/com/prizm/campaign/service/RedemptionAuditListener.java) sends
+  it to the audit service only after commit. As a result:
+  - the HTTP call no longer runs while the campaign lock is held;
+  - a redemption that gets rolled back is never audited;
+  - an audit failure still doesn't fail the request, and the error log now
+    includes the voucher code and the exception.
+
+  Tests, in ConcurrentRedemptionTest.java
+  (src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java): 8 threads
+  start at the same moment.
+  - One user redeeming 8 different vouchers gets exactly 2.
+  - 8 users redeeming the same voucher produce exactly 1 success.
+
+  This test commits for real, so it creates its own campaign (id 950) and
+  deletes it afterwards. AuditClient is mocked, which also lets the test check
+  that the audit call happens exactly twice.
+
+  I confirmed the test can catch the bug: with the lock temporarily removed,
+  both cases failed on all 5 runs (8 successes where 2 and 1 were expected). The
+  lock is back in place.
+
+  Trade-off: redemptions within one campaign now run one at a time, so a very
+  busy campaign queues its requests. Each lock is held only for a few quick
+  database statements, so I don't expect this to matter. If it ever does, the
+  next step is the per-user counter table I mentioned in the plan.
+
+  Not changed: voidVoucher doesn't take the lock, so a void that lands at the
+  same moment as a redeem of the same voucher could still overwrite it. That
+  race was there before and doesn't affect the limit, so I left it alone. It's a
+  two-line fix if you want it.
+
+  Remaining from the plan: the optional reason code on RedeemResponse, and the
+  README update.
+
+❯ <ide_opened_file>The user opened the file /Users/daniel/Projects/voucher-serv
+  ice/src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java in the
+  IDE. This may or may not be related to the current task.</ide_opened_file>
+
+❯ What would the reason code on RedeemResponse look like?
+
+⏺ It would be a small enum, plus one new field on the response that's set on
+  every failure. Here's a sketch; I haven't changed any code.
+
+  Enum, one value per existing failure:
+  public enum RedeemFailureReason {
+      VOUCHER_NOT_FOUND,
+      VOUCHER_ALREADY_REDEEMED,
+      VOUCHER_VOID,
+      CAMPAIGN_INACTIVE,
+      CAMPAIGN_OUT_OF_STOCK,
+      USER_LIMIT_REACHED
+  }
+
+  RedeemResponse: fail takes the reason alongside the message.
+  private RedeemFailureReason reason;   // null when result is "OK"
+
+  public static RedeemResponse fail(RedeemFailureReason reason, String message)
+  {
+      RedeemResponse r = new RedeemResponse();
+      r.result = "FAILED";
+      r.reason = reason;
+      r.message = message;
+      return r;
+  }
+
+  public RedeemFailureReason getReason() { return reason; }
+
+  In VoucherService, each existing fail(...) call gets its code:
+  return RedeemResponse.fail(RedeemFailureReason.USER_LIMIT_REACHED,
+          "Redemption limit reached: a user may redeem at most " + limit + "
+  voucher(s) in this campaign");
+
+  What the storefront would get back:
+  {
+    "result": "FAILED",
+    "voucherCode": null,
+    "remainingStock": null,
+    "message": "Redemption limit reached: a user may redeem at most 2 voucher(s)
+  in this campaign",
+    "reason": "USER_LIMIT_REACHED"
+  }
+  Successful responses would have "reason": null.
+
+  Why it helps: the storefront can branch on a stable value, for example showing
+  "you've used all your vouchers for this promotion". Today it would have to
+  match on message text, which breaks if anyone rewords a message. Tests can
+  also assert getReason() == USER_LIMIT_REACHED rather than checking a message
+  prefix.
+
+  Compatibility: adding the field is safe for existing clients. result, message
+  and the HTTP 200 status are unchanged, and clients that ignore unknown JSON
+  fields won't notice. Two choices to make:
+  - Cover all failures, not just the new one. I'd do this. It's six call sites,
+    and a code that only appears on one failure type would be confusing.
+  - Optionally, a limit value on the response. It could carry the limit (and how
+    many the user has used) as numbers, so the storefront can build its own
+    wording. I'd leave that out unless the storefront asks for it.
+
+  If you want this, I'll implement it and update the tests to check the codes.
+
+❯ Sure, go ahead and implement this.
+
+  Read 4 files (ctrl+o to expand)
+
+⏺ Write(src/main/java/com/prizm/campaign/dto/RedeemFailureReason.java)
+  ⎿  Wrote 14 lines to
+     src/main/java/com/prizm/campaign/dto/RedeemFailureReason.java
+       1 package com.prizm.campaign.dto;
+       2
+       3 /**
+       4  * Machine-readable reason a redeem or void request failed. Clie
+         nts should branch on this,
+       5  * not on {@link RedeemResponse#getMessage()}, whose wording may
+          change.
+       6  */
+       7 public enum RedeemFailureReason {
+       8     VOUCHER_NOT_FOUND,
+     … +6 lines (ctrl+o to expand)
+
+⏺ Update(src/main/java/com/prizm/campaign/dto/RedeemResponse.java)
+  ⎿  Added 1 line
+       6      private String voucherCode;
+       7      private Integer remainingStock;
+       8      private String message;
+       9 +    private RedeemFailureReason reason;   // null when result i
+         +s "OK"                                                         
+      10 
+      11      public static RedeemResponse ok(String code, Integer remain
+          ing) {
+      12          RedeemResponse r = new RedeemResponse();
+
+⏺ Update(src/main/java/com/prizm/campaign/dto/RedeemResponse.java)
+  ⎿  Added 2 lines, removed 1 line
+      16          return r;
+      17      }
+      18 
+      19 -    public static RedeemResponse fail(String message) {        
+      19 +    public static RedeemResponse fail(RedeemFailureReason reaso
+         +n, String message) {                                           
+      20          RedeemResponse r = new RedeemResponse();
+      21          r.result = "FAILED";
+      22 +        r.reason = reason;                                     
+      23          r.message = message;
+      24          return r;
+      25      }
+
+⏺ Update(src/main/java/com/prizm/campaign/dto/RedeemResponse.java)
+  ⎿  Added 1 line
+      28      public String getVoucherCode() { return voucherCode; }
+      29      public Integer getRemainingStock() { return remainingStock;
+           }
+      30      public String getMessage() { return message; }
+      31 +    public RedeemFailureReason getReason() { return reason; }  
+      32  }
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 1 line, removed 1 line
+      39 
+      40          Long campaignId = voucherRepository.findCampaignIdByCod
+          e(code);
+      41          if (campaignId == null) {
+      42 -            return RedeemResponse.fail("Voucher not found");   
+      42 +            return RedeemResponse.fail(VOUCHER_NOT_FOUND, "Vouc
+         +her not found");                                               
+      43          }
+      44 
+      45          Campaign campaign = campaignRepository.findByIdForUpdat
+          e(campaignId).get();
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 4 lines, removed 4 lines
+      48          Voucher voucher = voucherRepository.findByCode(code);
+      49 
+      50          if ("REDEEMED".equals(voucher.getStatus())) {
+      51 -            return RedeemResponse.fail("Voucher already redeeme
+         -d");                                                           
+      51 +            return RedeemResponse.fail(VOUCHER_ALREADY_REDEEMED
+         +, "Voucher already redeemed");                                 
+      52          }
+      53 
+      54          if ("VOID".equals(voucher.getStatus())) {
+      55 -            return RedeemResponse.fail("Voucher is void");     
+      55 +            return RedeemResponse.fail(VOUCHER_VOID, "Voucher i
+         +s void");                                                      
+      56          }
+      57 
+      58          if (!campaign.isActive()) {
+      59 -            return RedeemResponse.fail("Campaign is not active"
+         -);                                                             
+      59 +            return RedeemResponse.fail(CAMPAIGN_INACTIVE, "Camp
+         +aign is not active");                                          
+      60          }
+      61 
+      62          if (campaign.getRemainingStock() <= 0) {
+      63 -            return RedeemResponse.fail("Campaign out of stock")
+         -;                                                              
+      63 +            return RedeemResponse.fail(CAMPAIGN_OUT_OF_STOCK, "
+         +Campaign out of stock");                                       
+      64          }
+      65 
+      66          // Counts every past redemption, including vouchers tha
+          t were later voided.
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 1 line, removed 1 line
+      67          int limit = campaign.getMaxRedemptionsPerUser();
+      68          long used = redemptionRepository.countByCampaignIdAndUs
+          erId(campaign.getId(), userId);
+      69          if (used >= limit) {
+      70 -            return RedeemResponse.fail("Redemption limit reache
+         -d: a user may redeem at most "                                 
+      70 +            return RedeemResponse.fail(USER_LIMIT_REACHED, "Red
+         +emption limit reached: a user may redeem at most "             
+      71                      + limit + " voucher(s) in this campaign");
+      72          }
+      73 
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 1 line, removed 1 line
+      93      public RedeemResponse voidVoucher(String code) {
+      94          Voucher voucher = voucherRepository.findByCode(code);
+      95          if (voucher == null) {
+      96 -            return RedeemResponse.fail("Voucher not found");   
+      96 +            return RedeemResponse.fail(VOUCHER_NOT_FOUND, "Vouc
+         +her not found");                                               
+      97          }
+      98          voucher.setStatus("VOID");
+      99          voucherRepository.save(voucher);
+
+⏺ Update(src/main/java/com/prizm/campaign/service/VoucherService.java)
+  ⎿  Added 2 lines
+      14 
+      15  import java.util.Date;
+      16 
+      17 +import static com.prizm.campaign.dto.RedeemFailureReason.*;    
+      18 +                                                               
+      19  @Service
+      20  public class VoucherService {
+      21 
+
+⏺ The editor errors are from partway through; the static import added last
+  resolves them. Now the tests: check the codes in the existing ones and cover
+  the failure types that had no test.
+
+⏺ Write(src/test/java/com/prizm/campaign/VoucherServiceTest.java)
+  ⎿  Added 42 lines
+       1  package com.prizm.campaign;
+       2 
+       3  import com.prizm.campaign.dto.RedeemResponse;
+       4 +import com.prizm.campaign.model.Campaign;                      
+       5 +import com.prizm.campaign.repository.CampaignRepository;       
+       6  import com.prizm.campaign.service.VoucherService;
+       7  import org.junit.jupiter.api.Test;
+       8  import org.springframework.beans.factory.annotation.Autowired;
+       9  import org.springframework.boot.test.context.SpringBootTest;
+      10  import org.springframework.transaction.annotation.Transactional
+          ;
+      11 
+      12 +import static com.prizm.campaign.dto.RedeemFailureReason.*;    
+      13  import static org.junit.jupiter.api.Assertions.assertEquals;
+      14 +import static org.junit.jupiter.api.Assertions.assertNull;     
+      15 
+      16  @SpringBootTest
+      17  @Transactional
+     ...
+      20      @Autowired
+      21      private VoucherService voucherService;
+      22 
+      23 +    @Autowired                                                 
+      24 +    private CampaignRepository campaignRepository;             
+      25 +                                                               
+      26      @Test
+      27      void redeemActiveVoucherSucceeds() {
+      28          RedeemResponse res = voucherService.redeem("RAYA-0001",
+           "user-1");
+      29          assertEquals("OK", res.getResult());
+      30 +        assertNull(res.getReason());                           
+      31      }
+      32 
+      33      @Test
+      34      void redeemAlreadyRedeemedVoucherFails() {
+      35          RedeemResponse res = voucherService.redeem("RAYA-0004",
+           "user-2");
+      36          assertEquals("FAILED", res.getResult());
+      37 +        assertEquals(VOUCHER_ALREADY_REDEEMED, res.getReason())
+         +;                                                              
+      38      }
+      39 
+      40      @Test
+      41      void redeemUnknownCodeFails() {
+      42          RedeemResponse res = voucherService.redeem("NOPE-9999",
+           "user-3");
+      43          assertEquals("FAILED", res.getResult());
+      44 +        assertEquals(VOUCHER_NOT_FOUND, res.getReason());      
+      45      }
+      46 +                                                               
+      47 +    @Test                                                      
+      48 +    void redeemVoidVoucherFails() {                            
+      49 +        RedeemResponse res = voucherService.redeem("RAYA-0005",
+         + "user-4");                                                    
+      50 +        assertEquals("FAILED", res.getResult());               
+      51 +        assertEquals(VOUCHER_VOID, res.getReason());           
+      52 +    }                                                          
+      53 +                                                               
+      54 +    @Test                                                      
+      55 +    void redeemInInactiveCampaignFails() {                     
+      56 +        RedeemResponse res = voucherService.redeem("EXPD-0001",
+         + "user-5");                                                    
+      57 +        assertEquals("FAILED", res.getResult());               
+      58 +        assertEquals(CAMPAIGN_INACTIVE, res.getReason());      
+      59 +    }                                                          
+      60 +                                                               
+      61 +    @Test                                                      
+      62 +    void redeemInOutOfStockCampaignFails() {                   
+      63 +        Campaign campaign = campaignRepository.findById(2L).orE
+         +lseThrow();                                                    
+      64 +        campaign.setRemainingStock(0);                         
+      65 +        campaignRepository.save(campaign);                     
+      66 +                                                               
+      67 +        RedeemResponse res = voucherService.redeem("MRDK-0001",
+         + "user-6");                                                    
+      68 +        assertEquals("FAILED", res.getResult());               
+      69 +        assertEquals(CAMPAIGN_OUT_OF_STOCK, res.getReason());  
+      70 +    }                                                          
+      71 +                                                               
+      72 +    @Test                                                      
+      73 +    void voidUnknownCodeFails() {                              
+      74 +        RedeemResponse res = voucherService.voidVoucher("NOPE-9
+         +999");                                                         
+      75 +        assertEquals("FAILED", res.getResult());               
+      76 +        assertEquals(VOUCHER_NOT_FOUND, res.getReason());      
+      77 +    }                                                          
+      78  }
+
+⏺ Update(src/test/java/com/prizm/campaign/RedemptionLimitTest.java)
+  ⎿  Added 1 line
+      32          RedeemResponse third = voucherService.redeem("RAYA-0003
+          ", "limit-user");
+      33 
+      34          assertEquals("FAILED", third.getResult());
+      35 +        assertEquals(RedeemFailureReason.USER_LIMIT_REACHED, th
+         +ird.getReason());                                              
+      36          assertTrue(third.getMessage().startsWith("Redemption li
+          mit reached"), third.getMessage());
+      37          // A rejected attempt changes nothing.
+      38          assertEquals("ACTIVE", voucherRepository.findByCode("RA
+          YA-0003").getStatus());
+
+⏺ Update(src/test/java/com/prizm/campaign/RedemptionLimitTest.java)
+  ⎿  Added 1 line, removed 1 line
+      45          // user-99 has one REDEEMED and one VOID redemption on 
+          campaign 1.
+      46          RedeemResponse res = voucherService.redeem("RAYA-0001",
+           "user-99");
+      47          assertEquals("FAILED", res.getResult());
+      48 -        assertTrue(res.getMessage().startsWith("Redemption limi
+         -t reached"), res.getMessage());                                
+      48 +        assertEquals(RedeemFailureReason.USER_LIMIT_REACHED, re
+         +s.getReason());                                                
+      49      }
+      50 
+      51      @Test
+
+⏺ Update(src/test/java/com/prizm/campaign/RedemptionLimitTest.java)
+  ⎿  Added 2 lines, removed 1 line
+      62 
+      63          // user-99 has 2 redemptions; with a limit of 3 one mor
+          e is allowed, then rejected.
+      64          assertEquals("OK", voucherService.redeem("RAYA-0001", "
+          user-99").getResult());
+      65 -        assertEquals("FAILED", voucherService.redeem("RAYA-0002
+         -", "user-99").getResult());                                    
+      65 +        assertEquals(RedeemFailureReason.USER_LIMIT_REACHED,   
+      66 +                voucherService.redeem("RAYA-0002", "user-99").g
+         +etReason());                                                   
+      67      }
+      68  }
+
+⏺ Update(src/test/java/com/prizm/campaign/RedemptionLimitTest.java)  ⎿  Added 1 line
+      1  package com.prizm.campaign;
+      2 
+      3 +import com.prizm.campaign.dto.RedeemFailureReason;              
+      4  import com.prizm.campaign.dto.RedeemResponse;
+      5  import com.prizm.campaign.model.Campaign;
+      6  import com.prizm.campaign.repository.CampaignRepository;
+
+⏺ Update(src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java)
+  ⎿  Added 1 line
+      59          List<RedeemResponse> results = redeemConcurrently(i ->
+          code(i), i -> "racer");
+      60 
+      61          assertEquals(2, count(results, "OK"), "only the per-use
+          r limit may succeed");
+      62 +        assertEquals(VOUCHERS - 2, countReason(results, RedeemF
+         +ailureReason.USER_LIMIT_REACHED));                             
+      63          assertEquals(2, (int) jdbc.queryForObject(
+      64                  "SELECT COUNT(*) FROM redemption WHERE campaign
+          _id = ? AND user_id = 'racer'", Integer.class, CAMPAIGN_ID));
+      65          assertEquals(STOCK - 2, (int) jdbc.queryForObject(
+
+⏺ Update(src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java)
+  ⎿  Added 1 line
+      72          List<RedeemResponse> results = redeemConcurrently(i ->
+          code(0), i -> "user-" + i);
+      73 
+      74          assertEquals(1, count(results, "OK"), "a voucher may on
+          ly be redeemed once");
+      75 +        assertEquals(VOUCHERS - 1, countReason(results, RedeemF
+         +ailureReason.VOUCHER_ALREADY_REDEEMED));                       
+      76          assertEquals(STOCK - 1, (int) jdbc.queryForObject(
+      77                  "SELECT remaining_stock FROM campaign WHERE id 
+          = ?", Integer.class, CAMPAIGN_ID));
+      78      }
+
+⏺ Update(src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java)
+  ⎿  Added 4 lines
+      105          return results.stream().filter(r -> result.equals(r.ge
+           tResult())).count();
+      106      }
+      107 
+      108 +    private static long countReason(List<RedeemResponse> resul
+          +ts, RedeemFailureReason reason) {                             
+      109 +        return results.stream().filter(r -> reason == r.getRea
+          +son()).count();                                               
+      110 +    }                                                         
+      111 +                                                              
+      112      private static String code(int i) {
+      113          return "CONC-000" + i;
+      114      }
+
+⏺ Update(src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java)
+  ⎿  Added 1 line
+      1  package com.prizm.campaign;
+      2 
+      3 +import com.prizm.campaign.dto.RedeemFailureReason;              
+      4  import com.prizm.campaign.dto.RedeemResponse;
+      5  import com.prizm.campaign.service.AuditClient;
+      6  import com.prizm.campaign.service.VoucherService;
+
+⏺ The import errors cleared once the imports were added. I'll also add a test at
+  the HTTP level, so the JSON the storefront receives is covered too.
+
+⏺ Write(src/test/java/com/prizm/campaign/VoucherControllerTest.java)
+  ⎿  Wrote 41 lines to
+     src/test/java/com/prizm/campaign/VoucherControllerTest.java
+       1 package com.prizm.campaign;
+       2
+       3 import org.junit.jupiter.api.Test;
+       4 import org.springframework.beans.factory.annotation.Autowired;
+       5 import org.springframework.boot.test.autoconfigure.web.servlet.A
+         utoConfigureMockMvc;
+       6 import org.springframework.boot.test.context.SpringBootTest;
+       7 import org.springframework.test.web.servlet.MockMvc;
+       8 import org.springframework.transaction.annotation.Transactional;
+       9
+     … +32 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Every failed redeem or void response now includes a reason code alongside the
+  message. All 18 tests pass.
+
+  What changed:
+  - New RedeemFailureReason.java
+    (src/main/java/com/prizm/campaign/dto/RedeemFailureReason.java) with the six
+    codes: VOUCHER_NOT_FOUND, VOUCHER_ALREADY_REDEEMED, VOUCHER_VOID,
+    CAMPAIGN_INACTIVE, CAMPAIGN_OUT_OF_STOCK and USER_LIMIT_REACHED.
+  - RedeemResponse.java
+    (src/main/java/com/prizm/campaign/dto/RedeemResponse.java): new reason
+    field. fail(...) now requires a reason, so a future failure can't be added
+    without one. Successful responses have no reason.
+  - VoucherService.java
+    (src/main/java/com/prizm/campaign/service/VoucherService.java): each of the
+    seven failure returns passes its code. That's six in redeem and the "not
+    found" case in voidVoucher. The messages are unchanged.
+
+  Tests:
+  - VoucherServiceTest.java
+    (src/test/java/com/prizm/campaign/VoucherServiceTest.java): the existing
+    tests now check their codes. I added tests for the failure types that had
+    none: a void voucher, an inactive campaign, an out-of-stock campaign, and
+    voiding an unknown code.
+  - RedemptionLimitTest.java
+    (src/test/java/com/prizm/campaign/RedemptionLimitTest.java): now checks for
+    USER_LIMIT_REACHED instead of matching the start of the message.
+  - ConcurrentRedemptionTest.java
+    (src/test/java/com/prizm/campaign/ConcurrentRedemptionTest.java): also
+    checks why the losing requests failed. In the one-user race, the other 6 get
+    USER_LIMIT_REACHED; in the one-voucher race, the other 7 get
+    VOUCHER_ALREADY_REDEEMED.
+  - New VoucherControllerTest.java
+    (src/test/java/com/prizm/campaign/VoucherControllerTest.java): calls the
+    real endpoint and checks the JSON the storefront receives. A rejection over
+    the limit carries "reason": "USER_LIMIT_REACHED" and the full message. A
+    successful redeem has no reason.
+
+  Spring's JSON output includes null fields, so successful responses will
+  contain "reason": null, as in the earlier example.
+
+  The last item from the plan is the README update.
+
+❯ <ide_opened_file>The user opened the file /Users/daniel/Projects/voucher-serv
+  ice/src/main/java/com/prizm/campaign/dto/RedeemFailureReason.java in the IDE.
+  This may or may not be related to the current task.</ide_opened_file>
+
+❯ Update the README
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(README.md)
+  ⎿  Added 67 lines
+      22  | GET | `/campaigns/{id}/stats` | Stock + redemption counts |
+      23  | GET | `/campaigns/by-client/{clientCode}/stats` | Same, per c
+          lient |
+      24 
+      25 +### Redeem / void responses                                    
+      26 +                                                               
+      27 +Both endpoints return HTTP 200. Check `result` to see whether t
+         +he request succeeded.                                          
+      28 +                                                               
+      29 +```json                                                        
+      30 +{ "result": "OK", "voucherCode": "RAYA-0001", "remainingStock":
+         + 99, "message": null, "reason": null }                         
+      31 +```                                                            
+      32 +                                                               
+      33 +```json                                                        
+      34 +{                                                              
+      35 +  "result": "FAILED",                                          
+      36 +  "voucherCode": null,                                         
+      37 +  "remainingStock": null,                                      
+      38 +  "message": "Redemption limit reached: a user may redeem at mo
+         +st 2 voucher(s) in this campaign",                             
+      39 +  "reason": "USER_LIMIT_REACHED"                               
+      40 +}                                                              
+      41 +```                                                            
+      42 +                                                               
+      43 +On failure, branch on `reason`. `message` is for people to read
+         + and its wording may change.                                   
+      44 +                                                               
+      45 +| `reason` | When |                                            
+      46 +|---|---|                                                      
+      47 +| `VOUCHER_NOT_FOUND` | No voucher with that code (redeem or vo
+         +id) |                                                          
+      48 +| `VOUCHER_ALREADY_REDEEMED` | Voucher was already redeemed |  
+      49 +| `VOUCHER_VOID` | Voucher has been voided |                   
+      50 +| `CAMPAIGN_INACTIVE` | Voucher's campaign is not active |     
+      51 +| `CAMPAIGN_OUT_OF_STOCK` | Campaign's `remaining_stock` is 0 |
+      52 +| `USER_LIMIT_REACHED` | User has hit the campaign's per-user r
+         +edemption limit |                                              
+      53 +                                                               
+      54 +The checks run in the order listed, and the response reports th
+         +e first one that fails.                                        
+      55 +                                                               
+      56 +## Per-user redemption limit                                   
+      57 +                                                               
+      58 +Each campaign caps how many vouchers a single user may redeem i
+         +n it                                                           
+      59 +(`campaign.max_redemptions_per_user`, minimum 1).              
+      60 +                                                               
+      61 +- **Default is 2.** It's set as the column default in `schema.s
+         +ql` and nowhere else.                                          
+      62 +  A campaign saved without a limit gets 2. Set a value explicit
+         +ly for a different limit.                                      
+      63 +- **Every redemption counts, including vouchers that were later
+         + voided.** Voiding a                                           
+      64 +  voucher does not give the user their slot back (just as it do
+         +esn't return stock).                                           
+      65 +- **The limit is per campaign.** Reaching it in one campaign do
+         +esn't affect others.                                           
+      66 +                                                               
+      67 +### Concurrency                                                
+      68 +                                                               
+      69 +`redeem` runs in one transaction and starts by locking the camp
+         +aign row                                                       
+      70 +(`SELECT ... FOR UPDATE`). Redemptions within the same campaign
+         + therefore run one at                                          
+      71 +a time, so simultaneous requests can't get past the voucher-sta
+         +tus, stock or                                                  
+      72 +per-user limit checks. Different campaigns don't block each oth
+         +er.                                                            
+      73 +                                                               
+      74 +The audit event is sent **after the transaction commits**      
+      75 +(`RedemptionAuditListener`), so the HTTP call never runs while 
+         +the lock is held, and                                          
+      76 +a rolled-back redemption is never audited. An audit failure is 
+         +logged and does not                                            
+      77 +fail the redemption.                                           
+      78 +                                                               
+      79 +### Migrating an existing database                             
+      80 +                                                               
+      81 +The in-memory H2 database is rebuilt from `schema.sql` on start
+         +up. A persistent                                               
+      82 +database needs:                                                
+      83 +                                                               
+      84 +```sql                                                         
+      85 +ALTER TABLE campaign ADD COLUMN max_redemptions_per_user INT NO
+         +T NULL DEFAULT 2;                                              
+      86 +ALTER TABLE campaign ADD CONSTRAINT chk_campaign_max_redemption
+         +s CHECK (max_redemptions_per_user >= 1);                       
+      87 +CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+         +gn_id, user_id);                                               
+      88 +```                                                            
+      89 +                                                               
+      90 +Existing campaigns get the default limit of 2.                 
+      91 +                                                               
+      92  ## Sample data
+      93 
+      94  Campaign 1 (`ACME`, "Raya Flash Deal") — vouchers `RAYA-0001` …
+           `RAYA-0006`
+
+⏺ Update(README.md)
+  ⎿  Added 5 lines, removed 1 line
+       95  Campaign 2 (`NOVA`, "Merdeka Giveaway") — vouchers `MRDK-0001`
+           , `MRDK-0002`
+       96  Campaign 3 (`ACME`) — inactive, no stock
+       97 
+       98 -`user-99` already has redemption history on campaign 1.       
+       98 +All three campaigns use the default limit of 2 redemptions per
+          + user.                                                        
+       99 
+      100 +`user-99` has two redemptions on campaign 1 (`RAYA-0004` redee
+          +med, `RAYA-0005` later                                        
+      101 +voided). Both count, so `user-99` is already at the limit on c
+          +ampaign 1 and further                                         
+      102 +redeems there fail with `USER_LIMIT_REACHED`. `user-99` can st
+          +ill redeem on campaign 2.                                     
+      103 +                                                              
+      104  ## Tests
+      105 
+      106  ```
+
+⏺ Update(README.md)
+  ⎿  Added 5 lines
+      106  ```
+      107  ./gradlew test
+      108  ```
+      109 +                                                              
+      110 +Most test classes are `@Transactional` and roll back after eac
+          +h test, so they don't                                         
+      111 +change the shared seed data and can run in any order. `Concurr
+          +entRedemptionTest` is the                                     
+      112 +exception: it needs real commits, so it creates its own campai
+          +gn (id 950) and deletes                                       
+      113 +it afterwards.                                                
+
+⏺ Written for: engineers working on this service, and storefront developers who
+  call it.
+
+  I've updated the README (README.md). It has these new sections:
+
+  - Redeem / void responses: example JSON for a success and for a failure, plus
+    a table of the six reason codes and when each one occurs. Clients are told
+    to branch on reason, not on message, and that checks run in the order
+    listed.
+  - Per-user redemption limit:
+    - the default of 2 is set only in schema.sql;
+    - voided redemptions still count;
+    - the limit applies per campaign.
+  - Concurrency: redemptions within one campaign run one at a time because of
+    the campaign row lock, and the audit event is sent after commit.
+  - Migrating an existing database: the SQL to add the column, the check and the
+    index to a persistent database.
+
+  Two existing sections changed:
+
+  - Sample data: all three campaigns use the default limit. user-99 is already
+    at the limit on campaign 1 but can still redeem on campaign 2.
+  - Tests: most test classes roll back after each test, and
+    ConcurrentRedemptionTest uses its own campaign (id 950) that it deletes
+    afterwards.
+
+  That completes everything in the plan.
+
+❯ <ide_opened_file>The user opened the file
+  /Users/daniel/Projects/voucher-service/NOTES.md in the IDE. This may or may
+  not be related to the current task.</ide_opened_file>
+
+❯ For the audit, is it necessary to use publishEvent so that the audit is sent
+  after the voucher redemption attempt is completed? Originally, the audit
+  record is only sent after the redemption process has completed.
+
+⏺ Not publishEvent specifically, no. But once redeem became @Transactional,
+  something has to hold the audit call back until the commit, and that's the job
+  the event does.
+
+  Why the original order no longer works on its own. Before my change, redeem
+  had no transaction, so each save(...) was committed the moment it ran. By the
+  time the audit line ran, the redemption really was finished and stored.
+
+  Now the voucher, stock and redemption writes all belong to one transaction,
+  which commits only when redeem returns. If the audit call stayed at the end of
+  the method, it would run before that commit. That causes two problems:
+
+  1. The campaign lock would be held during the audit HTTP call. AuditClient
+     uses a RestTemplate with no timeout. If the audit service were slow, every
+     redemption in that campaign would queue behind it, and some could fail when
+     the database's wait for the lock runs out.
+  2. A failed redemption could still be audited. If the commit failed after the
+     audit was sent (a database error, for example), the audit service would
+     hold a record of a redemption that never happened.
+
+  So the audit should run after commit, which matches what "after the redemption
+  process has completed" means now. There are a few ways to get that:
+
+  Approach: Event + @TransactionalEventListener(AFTER_COMMIT) (current)
+  Notes: Keeps auditing separate from the redeem logic. Costs two small extra
+    classes and some indirection.
+  ────────────────────────────────────────
+  Approach: TransactionSynchronizationManager.registerSynchronization(...)
+    with afterCommit() inside redeem
+  Notes: Same behaviour with no extra classes, and the audit call stays
+    visible in redeem. A bit more Spring plumbing inline.
+  ────────────────────────────────────────
+  Approach: Audit from the caller after the transactional redeem returns (e.g.
+    in VoucherController)
+  Notes: Simplest to read. The audit then depends on every caller remembering
+    to do it, and the caller needs the client code, which RedeemResponse
+    doesn't currently carry.
+
+  The first two behave identically. If you'd rather have less indirection, I'd
+  switch to registerSynchronization: it removes RedemptionCompletedEvent and
+  RedemptionAuditListener, and the audit call sits back in redeem, roughly where
+  it was originally:
+
+  TransactionSynchronizationManager.registerSynchronization(new
+  TransactionSynchronization() {
+      @Override
+      public void afterCommit() {
+          try {
+              auditClient.recordRedemption(clientCode, voucherCode, userId);
+          } catch (Exception e) {
+              log.error("audit call failed for voucher {}", voucherCode, e);
+          }
+      }
+  });
+
+  The existing tests would stay valid with either version, including the check
+  in ConcurrentRedemptionTest that the audit runs exactly twice. Do you want me
+  to switch to it, or keep the event?
