@@ -34,8 +34,8 @@ BUG! exception in phase 'semantic analysis' in source unit '_BuildScript_' Unsup
 
 At first, I wasn't able to figure out the problem. After going through the gradle files, I realized that the current gradle version being used is 8.7 and the Java version I should use is 17. Following my IDE, I had mistakenly installed version 25. My issue was resolved after I installed the version 17 JDK from Eclipse Temurin :)
 
-# Which AI suggestion did I reject, and why?
+### Which AI suggestion did I reject, and why?
 When defining the database schema and models, Claude Opus 5.5 had suggested to hardcode the maximum redemptions per user to 2 in the Java backend. If this was done, every campaign's voucher redemption limit will be set to 2 and the maximum redemption value from the database will be ignored. As I need the default value to be used if a limit wasn't set, while allowing for a different redemption limit for new campaigns, I rejected the AI's suggestion and just had the limit be set at the database.
 
-# What took me the longest?
+### What took me the longest?
 The part that took me the longest was actually the setup. As I mentioned, I was working on a laptop that had never been used to develop Java + Spring Boot applications before. It took me almost an hour to set up my local environment. 
