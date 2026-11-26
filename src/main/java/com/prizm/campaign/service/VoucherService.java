@@ -7,17 +7,17 @@ import com.prizm.campaign.model.Voucher;
 import com.prizm.campaign.repository.CampaignRepository;
 import com.prizm.campaign.repository.RedemptionRepository;
 import com.prizm.campaign.repository.VoucherRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Date;
 
+import static com.prizm.campaign.dto.RedeemFailureReason.*;
+
 @Service
 public class VoucherService {
-
-    private static final Logger log = LoggerFactory.getLogger(VoucherService.class);
 
     @Autowired
     private VoucherRepository voucherRepository;
@@ -29,31 +29,48 @@ public class VoucherService {
     private RedemptionRepository redemptionRepository;
 
     @Autowired
-    private AuditClient auditClient;
+    private ApplicationEventPublisher eventPublisher;
 
+    /**
+     * Locks the voucher's campaign row first, then reads and checks everything else.
+     * Concurrent redemptions in the same campaign therefore run one at a time, so the
+     * voucher-status, stock and per-user-limit checks can't be passed twice by racing requests.
+     */
+    @Transactional
     public RedeemResponse redeem(String code, String userId) {
 
-        Voucher voucher = voucherRepository.findByCode(code);
-        if (voucher == null) {
-            return RedeemResponse.fail("Voucher not found");
+        Long campaignId = voucherRepository.findCampaignIdByCode(code);
+        if (campaignId == null) {
+            return RedeemResponse.fail(VOUCHER_NOT_FOUND, "Voucher not found");
         }
 
+        Campaign campaign = campaignRepository.findByIdForUpdate(campaignId).get();
+
+        // Read after the lock, so this sees any redemption committed by a request that held it before us.
+        Voucher voucher = voucherRepository.findByCode(code);
+
         if ("REDEEMED".equals(voucher.getStatus())) {
-            return RedeemResponse.fail("Voucher already redeemed");
+            return RedeemResponse.fail(VOUCHER_ALREADY_REDEEMED, "Voucher already redeemed");
         }
 
         if ("VOID".equals(voucher.getStatus())) {
-            return RedeemResponse.fail("Voucher is void");
+            return RedeemResponse.fail(VOUCHER_VOID, "Voucher is void");
         }
 
-        Campaign campaign = campaignRepository.findById(voucher.getCampaignId()).get();
-
         if (!campaign.isActive()) {
-            return RedeemResponse.fail("Campaign is not active");
+            return RedeemResponse.fail(CAMPAIGN_INACTIVE, "Campaign is not active");
         }
 
         if (campaign.getRemainingStock() <= 0) {
-            return RedeemResponse.fail("Campaign out of stock");
+            return RedeemResponse.fail(CAMPAIGN_OUT_OF_STOCK, "Campaign out of stock");
+        }
+
+        // Counts every past redemption, including vouchers that were later voided.
+        int limit = campaign.getMaxRedemptionsPerUser();
+        long used = redemptionRepository.countByCampaignIdAndUserId(campaign.getId(), userId);
+        if (used >= limit) {
+            return RedeemResponse.fail(USER_LIMIT_REACHED, "Redemption limit reached: a user may redeem at most "
+                    + limit + " voucher(s) in this campaign");
         }
 
         voucher.setStatus("REDEEMED");
@@ -68,11 +85,9 @@ public class VoucherService {
                 voucher.getId(), campaign.getId(), userId, new Date());
         redemptionRepository.save(redemption);
 
-        try {
-            auditClient.recordRedemption(campaign.getClientCode(), voucher.getCode(), userId);
-        } catch (Exception e) {
-            log.error("audit call failed");
-        }
+        // Audited by RedemptionAuditListener after commit, outside the campaign lock.
+        eventPublisher.publishEvent(
+                new RedemptionCompletedEvent(campaign.getClientCode(), voucher.getCode(), userId));
 
         return RedeemResponse.ok(voucher.getCode(), campaign.getRemainingStock());
     }
@@ -80,7 +95,7 @@ public class VoucherService {
     public RedeemResponse voidVoucher(String code) {
         Voucher voucher = voucherRepository.findByCode(code);
         if (voucher == null) {
-            return RedeemResponse.fail("Voucher not found");
+            return RedeemResponse.fail(VOUCHER_NOT_FOUND, "Voucher not found");
         }
         voucher.setStatus("VOID");
         voucherRepository.save(voucher);

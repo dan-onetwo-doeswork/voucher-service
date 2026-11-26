@@ -6,6 +6,7 @@ public class RedeemResponse {
     private String voucherCode;
     private Integer remainingStock;
     private String message;
+    private RedeemFailureReason reason;   // null when result is "OK"
 
     public static RedeemResponse ok(String code, Integer remaining) {
         RedeemResponse r = new RedeemResponse();
@@ -15,9 +16,10 @@ public class RedeemResponse {
         return r;
     }
 
-    public static RedeemResponse fail(String message) {
+    public static RedeemResponse fail(RedeemFailureReason reason, String message) {
         RedeemResponse r = new RedeemResponse();
         r.result = "FAILED";
+        r.reason = reason;
         r.message = message;
         return r;
     }
@@ -26,4 +28,5 @@ public class RedeemResponse {
     public String getVoucherCode() { return voucherCode; }
     public Integer getRemainingStock() { return remainingStock; }
     public String getMessage() { return message; }
+    public RedeemFailureReason getReason() { return reason; }
 }
