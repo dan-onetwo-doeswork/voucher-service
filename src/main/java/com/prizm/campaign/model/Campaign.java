@@ -1,8 +1,10 @@
 package com.prizm.campaign.model;
 
 import jakarta.persistence.*;
+import org.hibernate.annotations.DynamicInsert;
 
 @Entity
+@DynamicInsert
 @Table(name = "campaign")
 public class Campaign {
 
@@ -22,6 +24,11 @@ public class Campaign {
 
     private boolean active;
 
+    // Left null when not set: @DynamicInsert then omits the column on insert so the
+    // schema's DEFAULT applies. The default lives only in schema.sql.
+    @Column(name = "max_redemptions_per_user")
+    private Integer maxRedemptionsPerUser;
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public String getName() { return name; }
@@ -34,4 +41,6 @@ public class Campaign {
     public void setRemainingStock(int remainingStock) { this.remainingStock = remainingStock; }
     public boolean isActive() { return active; }
     public void setActive(boolean active) { this.active = active; }
+    public Integer getMaxRedemptionsPerUser() { return maxRedemptionsPerUser; }
+    public void setMaxRedemptionsPerUser(Integer maxRedemptionsPerUser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; }
 }
